@@ -1,52 +1,52 @@
 
-from fastapi import FastAPI, HTTPException
-from database import get_db_connection
+from fastapi import APIRouter, HTTPException
+from models.meeting_model import MeetingCreate
+from services.meeting_service import (
+    get_meetings,
+    get_meeting_by_id,
+    create_meeting
+)
 
-app = FastAPI()
-
-
-# GET API
-@app.get("/meetings")
-def get_meetings():
-
-    connection = get_db_connection()
-
-    try:
-        cursor = connection.cursor()
-
-        cursor.execute("SELECT * FROM Meeting")
-
-        meetings = cursor.fetchall()
-
-        return [dict(meeting) for meeting in meetings]
-
-    finally:
-        connection.close()
+router = APIRouter()
 
 
-# GET API - with query parameter of the meeting id
-@app.get("/meetings/{meeting_id}")
-def get_meeting_by_id(meeting_id: int):
+# GET API - Fetch all meetings
+@router.get("/meetings")
+def fetch_meetings():
+    return get_meetings()
 
-    connection = get_db_connection()
 
-    try:
-        cursor = connection.cursor()
+# GET API - Fetch meeting by ID
+@router.get("/meetings/{meeting_id}")
+def fetch_meeting_by_id(meeting_id: int):
 
-        cursor.execute(
-            "SELECT * FROM Meeting WHERE Idpk = ?",
-            (meeting_id,)
+    meeting = get_meeting_by_id(meeting_id)
+
+    if meeting is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No Meeting Found"
         )
 
-        meeting = cursor.fetchone()
+    return meeting
 
-        if meeting is None:
-            raise HTTPException(
-                status_code=404,
-                detail="No Meeting Found"
-            )
 
-        return dict(meeting)
+# POST API - Create a new meeting
+@router.post("/meetings", status_code=201)
+def add_meeting(meeting: MeetingCreate):
 
-    finally:
-        connection.close()
+    try:
+        return create_meeting(meeting)
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+        print("ERROR WHILE CREATING MEETING:", str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
