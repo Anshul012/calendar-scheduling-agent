@@ -11,6 +11,7 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
+# Tool Definition
 
 CREATE_MEETING_TOOL = {
     "type": "function",
