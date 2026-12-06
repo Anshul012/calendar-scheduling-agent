@@ -17,6 +17,7 @@ router = APIRouter(
     prefix="/meeting-user-mappings",
     tags=["Meeting User Mapping"]
 )
+user = "DEV_USER"
 
 # GET - Fetch all meeting user mappings
 @router.get("/")
@@ -58,29 +59,36 @@ def get_meeting_user_mapping(mapping_id: int):
         raise HTTPException(status_code=500, detail=str(e))
 
 # POST - Create meeting user mapping
-@router.post("/")
-def create_meeting_user_mapping_api(mapping: MeetingUserMappingCreate):
+@router.post("/meeting-user-mappings", status_code=201)
+def add_meeting_user_mapping(mappings: list[MeetingUserMappingCreate]):
 
     try:
-        result = create_meeting_user_mapping(mapping)
-
-        return {
-            "success": True,
-            "data": result
-        }
+        return create_meeting_user_mapping(
+            mappings,
+            created_by=user
+        )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print("ERROR WHILE CREATING MAPPING:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 # PUT - Update meeting user mapping
-@router.put("/{mapping_id}")
+@router.put("/meeting-user-mappings/{mapping_id}")
 def update_meeting_user_mapping_api(
     mapping_id: int,
     mapping: MeetingUserMappingUpdate
 ):
 
     try:
-        result = update_meeting_user_mapping(mapping_id, mapping)
+        result = update_meeting_user_mapping(
+            mapping_id,
+            mapping,
+            updated_by=user
+        )
 
         if result is None:
             raise HTTPException(
@@ -97,7 +105,10 @@ def update_meeting_user_mapping_api(
         raise
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 # DELETE - Delete meeting user mapping
 @router.delete("/{mapping_id}")

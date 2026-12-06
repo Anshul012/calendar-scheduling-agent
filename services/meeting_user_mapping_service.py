@@ -40,35 +40,51 @@ def get_meeting_user_mapping_by_id(mapping_id: int):
         connection.close()
 
 # POST - Create a new meeting user mapping
-def create_meeting_user_mapping(mapping):
+def create_meeting_user_mapping(mappings, created_by):
+
+    if not mappings:
+        raise ValueError("At least one mapping must be provided")
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
 
-        cursor.execute("""
-            INSERT INTO MeetingUserMapping (
-                MeetingId,
-                UserId,
-                IsActive,
-                CreatedBy,
-                CreatedOn
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            mapping.meeting_id,
-            mapping.user_id,
-            int(mapping.is_active),
-            mapping.created_by,
-            datetime.now().isoformat()
-        ))
+        current_time = datetime.now().isoformat()
+
+        created_mapping_ids = []
+
+        # Insert each mapping
+        for mapping in mappings:
+
+            cursor.execute("""
+                INSERT INTO MeetingUserMapping (
+                    MeetingId,
+                    UserId,
+                    IsActive,
+                    CreatedBy,
+                    CreatedOn,
+                    ModifiedBy,
+                    ModifiedOn
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                mapping.meeting_id,
+                mapping.user_id,
+                1,
+                created_by,
+                current_time,
+                created_by,
+                current_time
+            ))
+
+            created_mapping_ids.append(cursor.lastrowid)
 
         connection.commit()
 
         return {
-            "message": "Meeting user mapping created successfully",
-            "mapping_id": cursor.lastrowid
+            "message": "Meeting user mappings created successfully",
+            "mapping_ids": created_mapping_ids
         }
 
     except Exception:
@@ -79,43 +95,76 @@ def create_meeting_user_mapping(mapping):
         connection.close()
 
 # PUT - Update an existing meeting user mapping
-def update_meeting_user_mapping(mapping_id: int, mapping):
+def update_meeting_user_mapping(mapping_id, mapping, updated_by):
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
 
+        # Step 1: Fetch existing mapping
         cursor.execute("""
-            UPDATE MeetingUserMapping
-            SET
-                MeetingId = ?,
-                UserId = ?,
-                IsActive = ?,
-                CreatedBy = ?,
-                CreatedOn = ?,
-                ModifiedBy = ?,
-                ModifiedOn = ?
+            SELECT *
+            FROM MeetingUserMapping
             WHERE Idpk = ?
-        """, (
-            mapping.meeting_id,
-            mapping.user_id,
-            int(mapping.is_active),
-            mapping.created_by,
-            mapping.created_on.isoformat(),
-            mapping.modified_by,
-            datetime.now().isoformat(),
-            mapping_id
-        ))
+        """, (mapping_id,))
 
-        if cursor.rowcount == 0:
+        existing_mapping = cursor.fetchone()
+
+        if not existing_mapping:
             return None
+
+        # Step 2: Get only fields provided by the user
+        update_data = mapping.model_dump(
+            exclude_unset=True,
+            exclude_none=True
+        )
+
+        if not update_data:
+            return {
+                "message": "No fields provided for update"
+            }
+
+        # Step 3: Map Pydantic fields to database columns
+        column_mapping = {
+            "is_active": "IsActive"
+        }
+
+        update_fields = []
+        values = []
+
+        # Step 4: Generate dynamic UPDATE fields
+        for field, value in update_data.items():
+
+            column_name = column_mapping[field]
+
+            update_fields.append(f"{column_name} = ?")
+
+            values.append(value)
+
+        # Step 5: Update metadata
+        update_fields.append("ModifiedBy = ?")
+        values.append(updated_by)
+
+        update_fields.append("ModifiedOn = ?")
+        values.append(datetime.now().isoformat())
+
+        # Step 6: Add mapping ID
+        values.append(mapping_id)
+
+        # Step 7: Execute UPDATE query
+        query = f"""
+            UPDATE MeetingUserMapping
+            SET {', '.join(update_fields)}
+            WHERE Idpk = ?
+        """
+
+        cursor.execute(query, values)
 
         connection.commit()
 
         return {
-            "message": "Meeting user mapping updated successfully",
-            "mapping_id": mapping_id
+            "message": "Meeting user mapping updated successfully"
         }
 
     except Exception:

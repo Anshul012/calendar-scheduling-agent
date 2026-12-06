@@ -3,14 +3,45 @@ from database.database import get_db_connection
 from datetime import datetime
 
 
-# GET - Fetch all meetings
-def get_meetings():
+# Helper: Get active user details
+def get_active_user(cursor, user_id):
+
+    cursor.execute("""
+        SELECT Idpk, Name
+        FROM Users
+        WHERE Idpk = ?
+        AND IsActive = 1
+    """, (user_id,))
+
+    user = cursor.fetchone()
+
+    if not user:
+        raise ValueError("User does not exist or is inactive")
+
+    return dict(user)
+
+
+# GET - Fetch meetings accessible to the logged-in user
+def get_meetings(user_id):
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT * FROM Meetings")
+
+        cursor.execute("""
+            SELECT DISTINCT m.*
+            FROM Meetings m
+            LEFT JOIN MeetingUserMapping mum
+                ON m.Idpk = mum.MeetingId
+                AND mum.IsActive = 1
+            WHERE m.IsActive = 1
+            AND (
+                m.ScheduledBy = ?
+                OR mum.UserId = ?
+            )
+            ORDER BY m.StartTime DESC
+        """, (user_id, user_id))
 
         meetings = cursor.fetchall()
 
@@ -21,17 +52,26 @@ def get_meetings():
 
 
 # GET - Fetch meeting by ID
-def get_meeting_by_id(meeting_id: int):
+def get_meeting_by_id(meeting_id, user_id):
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
 
-        cursor.execute(
-            "SELECT * FROM Meetings WHERE Idpk = ?",
-            (meeting_id,)
-        )
+        cursor.execute("""
+            SELECT DISTINCT m.*
+            FROM Meetings m
+            LEFT JOIN MeetingUserMapping mum
+                ON m.Idpk = mum.MeetingId
+                AND mum.IsActive = 1
+            WHERE m.Idpk = ?
+            AND m.IsActive = 1
+            AND (
+                m.ScheduledBy = ?
+                OR mum.UserId = ?
+            )
+        """, (meeting_id, user_id, user_id))
 
         meeting = cursor.fetchone()
 
@@ -42,17 +82,102 @@ def get_meeting_by_id(meeting_id: int):
 
 
 # POST - Create a new meeting
-def create_meeting(meeting, created_by):
+def create_meeting(meeting, organizer_id):
 
     if meeting.end_time <= meeting.start_time:
         raise ValueError("End time must be after start time")
+
+    # Normalize participant emails
+    participant_emails = [
+        email.strip().lower()
+        for email in (meeting.participants or [])
+    ]
+
+    # Check duplicate emails
+    if len(participant_emails) != len(set(participant_emails)):
+        raise ValueError("Duplicate participants are not allowed")
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
+
         current_time = datetime.now().isoformat()
 
+        # Validate organizer
+        organizer = get_active_user(cursor, organizer_id)
+        organizer_name = organizer["Name"]
+
+        # Resolve participant emails into user IDs
+        if participant_emails:
+
+            placeholders = ",".join("?" for _ in participant_emails)
+
+            cursor.execute(f"""
+                SELECT Idpk, Email
+                FROM Users
+                WHERE LOWER(Email) IN ({placeholders})
+                AND IsActive = 1
+            """, tuple(participant_emails))
+
+            user_records = cursor.fetchall()
+
+            email_to_id = {
+                record["Email"].lower(): record["Idpk"]
+                for record in user_records
+            }
+
+            missing_emails = set(participant_emails) - set(email_to_id)
+
+            if missing_emails:
+                raise ValueError(
+                    f"Invalid or inactive participant emails: "
+                    f"{list(missing_emails)}"
+                )
+
+            participant_ids = [
+                email_to_id[email]
+                for email in participant_emails
+            ]
+
+        else:
+            participant_ids = []
+
+        # Combine organizer and participants
+        attendees = list(dict.fromkeys(
+            [organizer_id] + participant_ids
+        ))
+
+        # Check scheduling conflicts
+        placeholders = ",".join("?" for _ in attendees)
+
+        cursor.execute(f"""
+            SELECT DISTINCT m.Idpk
+            FROM Meetings m
+            LEFT JOIN MeetingUserMapping mum
+                ON m.Idpk = mum.MeetingId
+                AND mum.IsActive = 1
+            WHERE m.IsActive = 1
+            AND m.StartTime < ?
+            AND m.EndTime > ?
+            AND (
+                m.ScheduledBy IN ({placeholders})
+                OR mum.UserId IN ({placeholders})
+            )
+        """, (
+            meeting.end_time.isoformat(),
+            meeting.start_time.isoformat(),
+            *attendees,
+            *attendees
+        ))
+
+        if cursor.fetchall():
+            raise ValueError(
+                "One or more attendees already have a meeting "
+                "scheduled during this time"
+            )
+
+        # Insert meeting
         cursor.execute("""
             INSERT INTO Meetings (
                 MeetingName,
@@ -63,26 +188,63 @@ def create_meeting(meeting, created_by):
                 CreatedBy,
                 CreatedOn,
                 ModifiedBy,
-                ModifiedOn
+                ModifiedOn,
+                Description
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             meeting.meeting_name,
             meeting.start_time.isoformat(),
             meeting.end_time.isoformat(),
-            meeting.scheduled_by,
+            organizer_id,
             1,
-            created_by,
+            organizer_name,
             current_time,
-            created_by,   #Modified By is scheduled by
-            current_time           
+            organizer_name,
+            current_time,
+            meeting.description
         ))
+
+        meeting_id = cursor.lastrowid
+
+        # Insert meeting attendees
+        mapping_data = []
+
+        for user_id in attendees:
+
+            is_organizer = 1 if user_id == organizer_id else 0
+
+            mapping_data.append((
+                meeting_id,
+                user_id,
+                1,
+                organizer_name,
+                current_time,
+                organizer_name,
+                current_time,
+                is_organizer
+            ))
+
+        cursor.executemany("""
+            INSERT INTO MeetingUserMapping (
+                MeetingId,
+                UserId,
+                IsActive,
+                CreatedBy,
+                CreatedOn,
+                ModifiedBy,
+                ModifiedOn,
+                IsOrganizer
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, mapping_data)
 
         connection.commit()
 
         return {
             "message": "Meeting created successfully",
-            "meeting_id": cursor.lastrowid
+            "meeting_id": meeting_id,
+            "attendees": attendees
         }
 
     except Exception:
@@ -93,21 +255,36 @@ def create_meeting(meeting, created_by):
         connection.close()
 
 
-# PUT - Update a meeting based on a idpk provided
-
-
-def update_meeting(meeting_id, meeting, updated_by):
+# PUT - Update a meeting
+def update_meeting(meeting_id, meeting, user_id):
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
 
-        # Step 1: Get existing meeting
-        cursor.execute(
-            "SELECT * FROM Meetings WHERE Idpk = ?",
-            (meeting_id,)
-        )
+        # Step 1: Validate authenticated user
+        cursor.execute("""
+            SELECT Idpk, Name
+            FROM Users
+            WHERE Idpk = ?
+            AND IsActive = 1
+        """, (user_id,))
+
+        user = cursor.fetchone()
+
+        if not user:
+            raise ValueError("User does not exist or is inactive")
+
+        user_name = user["Name"]
+
+        # Step 2: Fetch existing meeting
+        cursor.execute("""
+            SELECT *
+            FROM Meetings
+            WHERE Idpk = ?
+            AND IsActive = 1
+        """, (meeting_id,))
 
         existing_meeting = cursor.fetchone()
 
@@ -116,13 +293,21 @@ def update_meeting(meeting_id, meeting, updated_by):
 
         existing_meeting = dict(existing_meeting)
 
-        # Step 2: Get only fields provided by the user
+        # Step 3: Validate organizer ownership
+        if existing_meeting["ScheduledBy"] != user_id:
+            raise PermissionError(
+                "You are not authorized to update this meeting"
+            )
+
+        # Step 4: Get provided fields
         update_data = meeting.model_dump(exclude_unset=True)
 
         if not update_data:
-            return {"message": "No fields provided for update"}
+            return {
+                "message": "No fields provided for update"
+            }
 
-        # Step 3: Validate updated meeting timings
+        # Step 5: Validate meeting timings
         start_time = update_data.get(
             "start_time",
             datetime.fromisoformat(existing_meeting["StartTime"])
@@ -133,26 +318,149 @@ def update_meeting(meeting_id, meeting, updated_by):
             datetime.fromisoformat(existing_meeting["EndTime"])
         )
 
-        if start_time <= end_time and start_time == end_time:
-            raise ValueError("End time must be after start time")
-
         if end_time <= start_time:
-            raise ValueError("End time must be after start time")
+            raise ValueError(
+                "End time must be after start time"
+            )
 
-        # Step 4: Map Pydantic fields to database columns
+        # Step 6: Fetch existing active attendees
+        cursor.execute("""
+            SELECT UserId
+            FROM MeetingUserMapping
+            WHERE MeetingId = ?
+            AND IsActive = 1
+        """, (meeting_id,))
+
+        existing_attendees = {
+            row["UserId"]
+            for row in cursor.fetchall()
+        }
+
+        # Ensure organizer is included
+        existing_attendees.add(user_id)
+
+        # Step 7: Resolve new participants if provided
+        if "participants" in update_data:
+
+            participant_emails = [
+                email.strip().lower()
+                for email in (update_data["participants"] or [])
+            ]
+
+            # Check duplicate emails
+            if len(participant_emails) != len(set(participant_emails)):
+                raise ValueError(
+                    "Duplicate participants are not allowed"
+                )
+
+            # Fetch participant IDs
+            if participant_emails:
+
+                placeholders = ",".join(
+                    "?" for _ in participant_emails
+                )
+
+                cursor.execute(f"""
+                    SELECT Idpk, Email
+                    FROM Users
+                    WHERE LOWER(Email) IN ({placeholders})
+                    AND IsActive = 1
+                """, tuple(participant_emails))
+
+                user_records = cursor.fetchall()
+
+                email_to_id = {
+                    row["Email"].lower(): row["Idpk"]
+                    for row in user_records
+                }
+
+                missing_emails = (
+                    set(participant_emails) - set(email_to_id)
+                )
+
+                if missing_emails:
+                    raise ValueError(
+                        f"Invalid or inactive participant emails: "
+                        f"{list(missing_emails)}"
+                    )
+
+                new_participant_ids = set(
+                    email_to_id[email]
+                    for email in participant_emails
+                )
+
+            else:
+                new_participant_ids = set()
+
+            # Remove organizer from participant list
+            new_participant_ids.discard(user_id)
+
+            # Final attendee list
+            new_attendees = (
+                new_participant_ids | {user_id}
+            )
+
+        else:
+            # Participants were not provided.
+            # Keep existing attendees.
+            new_attendees = existing_attendees
+
+        # Step 8: Check scheduling conflicts
+        placeholders = ",".join(
+            "?" for _ in new_attendees
+        )
+
+        cursor.execute(f"""
+            SELECT DISTINCT m.Idpk
+            FROM Meetings m
+            LEFT JOIN MeetingUserMapping mum
+                ON m.Idpk = mum.MeetingId
+                AND mum.IsActive = 1
+            WHERE m.IsActive = 1
+            AND m.Idpk <> ?
+            AND m.StartTime < ?
+            AND m.EndTime > ?
+            AND (
+                m.ScheduledBy IN ({placeholders})
+                OR mum.UserId IN ({placeholders})
+            )
+        """, (
+            meeting_id,
+            end_time.isoformat(),
+            start_time.isoformat(),
+            *new_attendees,
+            *new_attendees
+        ))
+
+        conflicts = cursor.fetchall()
+
+        if conflicts:
+            raise ValueError(
+                "One or more attendees already have another "
+                "meeting scheduled during this time"
+            )
+
+        # Step 9: Update meeting details
         column_mapping = {
             "meeting_name": "MeetingName",
             "start_time": "StartTime",
             "end_time": "EndTime",
-            "scheduled_by": "ScheduledBy",
-            "is_active": "IsActive"
+            "description": "Description"
         }
 
         update_fields = []
         values = []
 
-        # Step 5: Generate dynamic UPDATE fields
         for field, value in update_data.items():
+
+            # Participants are handled separately
+            if field == "participants":
+                continue
+
+            if field not in column_mapping:
+                raise ValueError(
+                    f"Invalid update field: {field}"
+                )
 
             column_name = column_mapping[field]
 
@@ -163,28 +471,118 @@ def update_meeting(meeting_id, meeting, updated_by):
 
             values.append(value)
 
-        # Step 6: Update metadata
-        update_fields.append("ModifiedBy = ?")
-        values.append(updated_by)
+        # Step 10: Update meeting metadata
+        if update_fields or "participants" in update_data:
 
-        update_fields.append("ModifiedOn = ?")
-        values.append(datetime.now().isoformat())
+            update_fields.append("ModifiedBy = ?")
+            values.append(user_name)
 
-        # Step 7: Add Meeting ID
-        values.append(meeting_id)
+            update_fields.append("ModifiedOn = ?")
+            values.append(datetime.now().isoformat())
 
-        # Step 8: Execute UPDATE query
-        query = f"""
-            UPDATE Meetings
-            SET {', '.join(update_fields)}
-            WHERE Idpk = ?
-        """
+            values.append(meeting_id)
 
-        cursor.execute(query, values)
+            query = f"""
+                UPDATE Meetings
+                SET {', '.join(update_fields)}
+                WHERE Idpk = ?
+                AND IsActive = 1
+            """
 
+            cursor.execute(query, values)
+
+        # Step 11: Update meeting participant mappings
+        if "participants" in update_data:
+
+            # Deactivate removed participants
+            removed_attendees = (
+                existing_attendees - new_attendees
+            )
+
+            for attendee_id in removed_attendees:
+
+                cursor.execute("""
+                    UPDATE MeetingUserMapping
+                    SET IsActive = 0,
+                        ModifiedBy = ?,
+                        ModifiedOn = ?
+                    WHERE MeetingId = ?
+                    AND UserId = ?
+                    AND IsActive = 1
+                """, (
+                    user_name,
+                    datetime.now().isoformat(),
+                    meeting_id,
+                    attendee_id
+                ))
+
+            # Add or reactivate participants
+            for attendee_id in new_attendees:
+
+                cursor.execute("""
+                    SELECT Idpk, IsActive
+                    FROM MeetingUserMapping
+                    WHERE MeetingId = ?
+                    AND UserId = ?
+                """, (meeting_id, attendee_id))
+
+                mapping = cursor.fetchone()
+
+                if mapping:
+
+                    # Reactivate existing inactive mapping
+                    if not mapping["IsActive"]:
+
+                        cursor.execute("""
+                            UPDATE MeetingUserMapping
+                            SET IsActive = 1,
+                                ModifiedBy = ?,
+                                ModifiedOn = ?,
+                                IsOrganizer = ?
+                            WHERE Idpk = ?
+                        """, (
+                            user_name,
+                            datetime.now().isoformat(),
+                            1 if attendee_id == user_id else 0,
+                            mapping["Idpk"]
+                        ))
+
+                else:
+
+                    # Insert new participant mapping
+                    current_time = datetime.now().isoformat()
+
+                    cursor.execute("""
+                        INSERT INTO MeetingUserMapping (
+                            MeetingId,
+                            UserId,
+                            IsActive,
+                            CreatedBy,
+                            CreatedOn,
+                            ModifiedBy,
+                            ModifiedOn,
+                            IsOrganizer
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        meeting_id,
+                        attendee_id,
+                        1,
+                        user_name,
+                        current_time,
+                        user_name,
+                        current_time,
+                        1 if attendee_id == user_id else 0
+                    ))
+
+        # Step 12: Commit transaction
         connection.commit()
 
-        return {"message": "Meeting updated successfully"}
+        return {
+            "message": "Meeting updated successfully",
+            "meeting_id": meeting_id,
+            "attendees": list(new_attendees)
+        }
 
     except Exception:
         connection.rollback()
@@ -194,21 +592,51 @@ def update_meeting(meeting_id, meeting, updated_by):
         connection.close()
 
 
-# Function to delete a meeting based on a idpk provided
-def delete_meeting(meeting_id: int):
+
+# DELETE - Soft delete a meeting
+def delete_meeting(meeting_id, user_id):
 
     connection = get_db_connection()
 
     try:
         cursor = connection.cursor()
 
+        # Step 1: Validate authenticated user
+        user = get_active_user(cursor, user_id)
+        user_name = user["Name"]
+
+        # Step 2: Fetch meeting
         cursor.execute("""
-            DELETE FROM Meetings
+            SELECT Idpk, ScheduledBy
+            FROM Meetings
             WHERE Idpk = ?
+            AND IsActive = 1
         """, (meeting_id,))
 
-        if cursor.rowcount == 0:
+        meeting = cursor.fetchone()
+
+        if not meeting:
             return None
+
+        # Step 3: Validate ownership
+        if meeting["ScheduledBy"] != user_id:
+            raise PermissionError(
+                "You are not authorized to delete this meeting"
+            )
+
+        # Step 4: Soft delete
+        cursor.execute("""
+            UPDATE Meetings
+            SET IsActive = 0,
+                ModifiedBy = ?,
+                ModifiedOn = ?
+            WHERE Idpk = ?
+            AND IsActive = 1
+        """, (
+            user_name,
+            datetime.now().isoformat(),
+            meeting_id
+        ))
 
         connection.commit()
 
