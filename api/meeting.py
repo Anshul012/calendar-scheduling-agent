@@ -1,6 +1,6 @@
 
 from fastapi import APIRouter, HTTPException
-from models.meeting_model import MeetingCreate
+from schemas.meeting_model import MeetingCreate
 from services.meeting_service import (
     get_meetings,
     get_meeting_by_id,
